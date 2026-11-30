@@ -365,17 +365,21 @@ if mode == "vlm1":
     for item in payload["candidates"]:
         img = Image.open(item["sheet_path"]).convert("RGB")
         prompt = (
-            f"You are curating a viral YouTube Short for '{payload['category_name']}'. "
-            "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5s). "
-            "Reject if it has TV news tickers, big watermarks, gaming, or AI animation. "
-            "Reply ONLY with strict JSON: "
-            '{"accept": true/false, "reason": "...", "start_sec": 0.0, "duration_sec": 6.0, '
-            '"impact_sec": 3.0, "score": 1-10, "punchline": "2 WORD HOOK"}'
+            f"You are a top 0.1% YouTube Shorts Curator for '{payload['category_name']}'. "
+            "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5 seconds, left-to-right, top-to-bottom). "
+            "Inspect carefully like a human editor:\n"
+            "1. REJECT (accept=false) if there are TV news tickers (GMA/Fox/Inside Edition), big subscribe watermarks, gaming footage, or AI animation.\n"
+            "2. Identify the exact Cause -> Payoff (Apex) -> Reaction arc. If a slow-mo replay starts after the reaction, set duration_sec BEFORE the replay.\n"
+            "3. Check if the vertical video has black pillarboxes on the left/right sides (has_black_sidebars=true).\n"
+            "4. Name the scene_setting in 1-2 words (e.g. living_room, stadium, roadway, forest, kitchen, gym) so we enforce visual diversity.\n"
+            "Reply ONLY with strict JSON:\n"
+            '{"accept": true/false, "reason": "...", "scene_setting": "...", "has_black_sidebars": true/false, '
+            '"start_sec": 0.0, "duration_sec": 6.0, "impact_sec": 3.0, "score": 1-10, "punchline": "2 WORD HOOK"}'
         )
         messages = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor(text=[text], images=[img], padding=True, return_tensors="pt").to(model.device)
-        out_ids = model.generate(**inputs, max_new_tokens=180)
+        out_ids = model.generate(**inputs, max_new_tokens=220)
         reply = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
         results.append({"id": item["id"], "raw": reply})
 else:
@@ -387,9 +391,12 @@ else:
     for item in payload["candidates"]:
         img = Image.open(item["sheet_path"]).convert("RGB")
         prompt = (
-            f"Verify and rank this clip for '{payload['category_name']}' (1-10 virality & clarity). "
-            "Confirm zero watermarks and complete Cause->Payoff->Reaction arc. "
-            'Reply ONLY with JSON: {"verified": true/false, "rank_score": 1-10}'
+            f"You are the Senior Video Ranker for '{payload['category_name']}'. "
+            "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
+            "1. Zero TV news graphics, zero heavy watermarks, 100% real-world footage.\n"
+            "2. Complete Cause -> Payoff -> Reaction story arc.\n"
+            "3. Score virality, stakes, and visual clarity from 1 to 10 (10 = Grandmaster Rank #1 finale).\n"
+            'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
         )
         msgs = [{"role": "user", "content": [img, prompt]}]
         reply = model.chat(image=None, msgs=msgs, tokenizer=tokenizer)
@@ -460,9 +467,13 @@ class DualVLMCurator:
         for c in accepted:
             m1 = vlm1_out.get(c["id"], {})
             m2 = vlm2_out.get(c["id"], {})
+            if m2.get("verified") is False and len(accepted) > 5:
+                continue
             total_score = float(m1.get("score", 6)) + float(m2.get("rank_score", 6))
             scored.append({
                 **c,
+                "scene_setting": str(m1.get("scene_setting", "general")).lower().strip(),
+                "has_black_sidebars": bool(m1.get("has_black_sidebars", False)),
                 "start_sec": float(m1.get("start_sec", 0.0)),
                 "duration_sec": min(8.5, max(4.5, float(m1.get("duration_sec", 6.0)))),
                 "impact_sec": float(m1.get("impact_sec", 3.0)),
@@ -470,12 +481,29 @@ class DualVLMCurator:
                 "total_score": total_score,
             })
 
+        # Enforce visual diversity: max 2 clips per scene_setting when enough candidates exist
+        scored.sort(key=lambda x: x["total_score"], reverse=True)
+        diverse = []
+        setting_counts: Dict[str, int] = {}
+        for item in scored:
+            s = item["scene_setting"]
+            if setting_counts.get(s, 0) < 2:
+                diverse.append(item)
+                setting_counts[s] = setting_counts.get(s, 0) + 1
+            if len(diverse) == 5:
+                break
+        if len(diverse) < 5:
+            for item in scored:
+                if item not in diverse:
+                    diverse.append(item)
+                if len(diverse) == 5:
+                    break
+
         # Sort ascending so index 0 = Rank 5 (lowest) ... index 4 = Rank 1 (highest, longest)
-        scored.sort(key=lambda x: x["total_score"])
-        top5 = scored[-5:]
-        if len(top5) == 5:
-            top5[4]["duration_sec"] = max(7.5, top5[4]["duration_sec"])
-        return top5
+        diverse.sort(key=lambda x: x["total_score"])
+        if len(diverse) == 5:
+            diverse[4]["duration_sec"] = max(7.5, diverse[4]["duration_sec"])
+        return diverse
 
 
 class GPURenderAndMaster:
@@ -497,12 +525,13 @@ class GPURenderAndMaster:
         for idx, item in enumerate(top5):
             rank = 5 - idx
             dst = clips_dir / f"clip_{rank}.mp4"
+            vf = "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,fps=30" if item.get("has_black_sidebars") else "fps=30"
             cmd = [
                 "ffmpeg", "-y",
                 "-ss", str(item["start_sec"]),
                 "-i", item["mp4_path"],
                 "-t", str(item["duration_sec"]),
-                "-vf", "fps=30",
+                "-vf", vf,
                 *v_codec, "-pix_fmt", "yuv420p",
                 "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
                 str(dst),
