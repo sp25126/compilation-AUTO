@@ -1820,6 +1820,69 @@
         ],
         "strict_visual_requirements": "Real candid moment of instant attraction, first-look awe, or mutual smile caught on camera."
       }
+    },
+    "dramatic_animal_voiceovers": {
+      "niche": "funny_animals",
+      "name": "Dramatic Animal Voiceovers",
+      "reference_url": "https://youtube.com/shorts/A5qnBoPq7t4",
+      "title_header": "Ranking Best",
+      "subject_header": "Dramatic Animal Voices",
+      "version_tag": "(Last One Made Me FART) \ud83d\udc80",
+      "banner_colors": {
+        "ranking": "#FFC000",
+        "best": "#FFFFFF",
+        "dramatic": "#FF1E1E",
+        "animal": "#FFFFFF",
+        "voices": "#39FF14"
+      },
+      "ladder_ranks": [
+        {
+          "rank": 1,
+          "color": "#FF1E1E",
+          "tag": "AWWW \ud83d\ude02"
+        },
+        {
+          "rank": 2,
+          "color": "#FFD700",
+          "tag": "SO FUNNY \ud83d\ude02"
+        },
+        {
+          "rank": 3,
+          "color": "#39FF14",
+          "tag": "GIRLS DM \ud83d\ude05"
+        },
+        {
+          "rank": 4,
+          "color": "#FFFFFF",
+          "tag": "GREAT MINDSET \ud83d\udc4c"
+        },
+        {
+          "rank": 5,
+          "color": "#FFFFFF",
+          "tag": "DIVERTED HIM \ud83d\ude02"
+        }
+      ],
+      "audio_hook": {
+        "stem": "public/audio/stems/cartoon_boing.mp3",
+        "voiceover_style": "anthropomorphic_dramatic_dialogue",
+        "duck_native_volume": 0.2
+      },
+      "timing_rules": {
+        "buildup_seconds": 4.0,
+        "punchline_seconds": 2.5
+      },
+      "harvester": {
+        "primary_queries": [
+          "talking animal voiceover funny shorts",
+          "klr productions funny animal dialogue",
+          "animals with human voices comedic ranking"
+        ],
+        "fallback_queries": [
+          "animals being derps talking voice",
+          "funny pet voiceover conversation shorts"
+        ],
+        "strict_visual_requirements": "Genuine, unscripted animal encounters with high anthropomorphic potential, mouth movements, or dramatic reactions."
+      }
     }
   }
 }

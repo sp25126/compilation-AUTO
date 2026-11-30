@@ -162,10 +162,10 @@ export const MrPurifiedWaterShort: React.FC<MrPurifiedWaterShortProps> = ({
       return rawPath;
     }
     let relative = rawPath.replace(/\\/g, '/');
-    if (relative.startsWith('public/')) {
+    if (relative.includes('/public/')) {
+      relative = relative.split('/public/')[1];
+    } else if (relative.startsWith('public/')) {
       relative = relative.slice('public/'.length);
-    } else if (relative.startsWith('/public/')) {
-      relative = relative.slice('/public/'.length);
     }
     return staticFile(relative);
   };
@@ -236,80 +236,61 @@ export const MrPurifiedWaterShort: React.FC<MrPurifiedWaterShortProps> = ({
               from={seq.startFrame}
               durationInFrames={seq.durationInFrames}
             >
-              {/* Visual Framing: Blurred background + Centered Video Card */}
-              <AbsoluteFill>
-                {/* Premium Dark Ambient Radial Background */}
+              {/* Visual Framing: Full-Bleed 9:16 Video Canvas with Impact Zoom */}
+              <AbsoluteFill style={{ overflow: 'hidden', backgroundColor: '#000000' }}>
+                {!isFrozen ? (
+                  <OffthreadVideo
+                    src={videoSrc}
+                    volume={(f) => {
+                      if (voSrc && f < voDurationFrames) return 0.35;
+                      if (hookSrc && f >= seq.freezeOffset) return 0.0;
+                      return 1.0;
+                    }}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      transform: `scale(${isImpactActive ? impactZoom : 1.0})`,
+                    }}
+                  />
+                ) : (
+                  <Img
+                    src={freezeImgSrc}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: 'cover',
+                      transform: `scale(${freezeZoom})`,
+                      filter: 'grayscale(35%) contrast(1.12) brightness(0.92)',
+                    }}
+                  />
+                )}
+
+                {/* Subtle Cinematic Vignette for Depth & Focus */}
                 <div
                   style={{
                     position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: '100%',
-                    height: '100%',
-                    background: 'radial-gradient(circle at center, #1c1d24 0%, #08080a 100%)',
+                    inset: 0,
+                    background:
+                      'radial-gradient(circle at center, transparent 60%, rgba(0, 0, 0, 0.45) 100%)',
+                    pointerEvents: 'none',
+                    zIndex: 10,
                   }}
                 />
 
-                {/* Foreground Card */}
-                <div
-                  style={{
-                    position: 'absolute',
-                    top: 0,
-                    left: 0,
-                    width: '100%',
-                    height: '100%',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    padding: '240px 18px 120px 18px',
-                  }}
-                >
+                {/* Flash impact on climax hits */}
+                {impactFlashOpacity > 0 && (
                   <div
                     style={{
-                      width: '100%',
-                      maxWidth: '1040px',
-                      maxHeight: '1440px',
-                      borderRadius: '18px',
-                      overflow: 'hidden',
-                      border: '3px solid #1a1a1a',
-                      boxShadow: '0 25px 60px rgba(0, 0, 0, 0.9)',
-                      backgroundColor: '#000000',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
+                      position: 'absolute',
+                      inset: 0,
+                      backgroundColor: '#FFFFFF',
+                      opacity: impactFlashOpacity,
+                      pointerEvents: 'none',
+                      zIndex: 15,
                     }}
-                  >
-                    {!isFrozen ? (
-                      <OffthreadVideo
-                        src={videoSrc}
-                        volume={(f) => {
-                          if (voSrc && f < voDurationFrames) return 0.35;
-                          if (hookSrc && f >= seq.freezeOffset) return 0.0;
-                          return 1.0;
-                        }}
-                        style={{
-                          width: '100%',
-                          maxHeight: '1400px',
-                          height: 'auto',
-                          objectFit: 'contain',
-                          transform: 'scale(1.0)',
-                        }}
-                      />
-                    ) : (
-                      <Img
-                        src={freezeImgSrc}
-                        style={{
-                          width: '100%',
-                          maxHeight: '1400px',
-                          height: 'auto',
-                          objectFit: 'contain',
-                          transform: `scale(${freezeZoom})`,
-                          filter: 'grayscale(35%) contrast(1.12) brightness(0.92)',
-                        }}
-                      />
-                    )}
-                  </div>
-                </div>
+                  />
+                )}
               </AbsoluteFill>
 
               {/* Neural Voiceover (Optional setup line, only if provided) */}

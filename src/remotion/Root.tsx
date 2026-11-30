@@ -2,6 +2,7 @@ import React from 'react';
 import { Composition, getInputProps } from 'remotion';
 import { CleanShort, CleanShortProps } from './CleanShort';
 import { MrPurifiedWaterShort, MrPurifiedWaterShortProps } from './MrPurifiedWaterShort';
+import { Compilation, CompilationProps } from './Compilation';
 
 const defaultProps: CleanShortProps = {
   clips: [
@@ -45,6 +46,22 @@ export const Root: React.FC = () => {
         width={1080}
         height={1920}
         defaultProps={defaultProps as unknown as Record<string, unknown>}
+      />
+      <Composition
+        id="Compilation"
+        component={Compilation as unknown as React.ComponentType<Record<string, unknown>>}
+        durationInFrames={clipsDuration || 900}
+        fps={30}
+        width={1080}
+        height={1920}
+        defaultProps={{
+          clips: defaultProps.clips.map((c) => ({
+            videoPath: c.videoPath,
+            durationInFrames: c.durationInFrames,
+          })),
+          subCategoryName: defaultProps.subCategoryName,
+          audioStem: 'skyfall_stem.mp3',
+        } as unknown as Record<string, unknown>}
       />
     </>
   );
