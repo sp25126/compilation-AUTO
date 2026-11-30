@@ -205,9 +205,51 @@ class DeduplicatedHarvester:
         with open(USED_DHASHES_PATH, "w", encoding="utf-8") as f:
             json.dump(sorted(self.used_dhashes), f, indent=2)
 
+    def _find_cookies(self) -> Optional[str]:
+        candidates = [
+            BASE_DIR / "cookies.txt",
+            BASE_DIR / "www.youtube.com_cookies.txt",
+            Path("/content/drive/MyDrive/LevelZeroOne_Factory/cookies.txt"),
+            Path("/content/drive/MyDrive/LevelZeroOne_Factory/www.youtube.com_cookies.txt"),
+        ]
+        for p in candidates:
+            if p.exists() and p.stat().st_size > 100:
+                return str(p)
+        return None
+
+    def _harvest_reddit(self, query: str, limit: int = 8) -> List[dict]:
+        import urllib.request, urllib.parse
+        url = f"https://www.reddit.com/search.json?q={urllib.parse.quote(query)}&sort=top&t=year&limit={limit}"
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; LevelZeroOneBot/1.0)"})
+        items = []
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for child in data.get("data", {}).get("children", []):
+                p = child.get("data", {})
+                vid_id = f"r_{p.get('id', '')}"
+                if not p.get("is_video") and "v.redd.it" not in p.get("url", "") and "streamable.com" not in p.get("url", ""):
+                    continue
+                if vid_id in self.used_ids:
+                    continue
+                items.append({
+                    "id": vid_id,
+                    "title": p.get("title", ""),
+                    "duration": 15,
+                    "url": f"https://www.reddit.com{p.get('permalink', '')}",
+                })
+        except Exception as e:
+            print(f"[Reddit] Search note for '{query}': {e}")
+        return items
+
     def harvest_category(self, cat_id: str, cat_info: dict, work_dir: Path, max_candidates: int = 10) -> List[dict]:
         work_dir.mkdir(parents=True, exist_ok=True)
         name = cat_info.get("name", cat_id.replace("_", " "))
+        cookies_path = self._find_cookies()
+        yt_auth = ["--cookies", cookies_path] if cookies_path else ["--extractor-args", "youtube:player_client=android,web"]
+        if cookies_path:
+            print(f"[Harvest] Using cookies: {cookies_path}")
+
         queries = [
             f"ytsearch8:{name} caught on camera shorts",
             f"ytsearch8:{name} viral moments shorts",
@@ -217,10 +259,12 @@ class DeduplicatedHarvester:
         candidates = []
         for q in queries:
             res = subprocess.run(
-                ["yt-dlp", "--js-runtimes", "node", "--flat-playlist", "--dump-json", q],
+                ["yt-dlp", "--js-runtimes", "node", *yt_auth, "--flat-playlist", "--dump-json", q],
                 capture_output=True,
                 text=True,
             )
+            if res.returncode != 0 and res.stderr.strip():
+                print(f"[yt-dlp search note] {res.stderr.strip().splitlines()[-1]}")
             for line in res.stdout.splitlines():
                 if not line.strip():
                     continue
@@ -245,22 +289,32 @@ class DeduplicatedHarvester:
                 except Exception:
                     pass
 
+        # Reddit fallback / supplement (works even on Colab datacenter IPs without YouTube cookies)
+        if len(candidates) < max_candidates:
+            for r_item in self._harvest_reddit(name, limit=10):
+                if r_item["id"] not in seen:
+                    seen.add(r_item["id"])
+                    candidates.append(r_item)
+
+        print(f"[Harvest] {cat_id}: {len(candidates)} candidate URLs found.")
         downloaded = []
         for c in candidates[:max_candidates]:
             vid = c["id"]
             mp4 = work_dir / f"{vid}.mp4"
             sheet = work_dir / f"{vid}_sheet.jpg"
             if not mp4.exists():
-                subprocess.run(
+                dl = subprocess.run(
                     [
-                        "yt-dlp", "--js-runtimes", "node",
+                        "yt-dlp", "--js-runtimes", "node", *yt_auth,
                         "-f", "bestvideo[height<=1920][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
                         "--merge-output-format", "mp4",
                         "-o", str(mp4), c["url"],
                     ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
                 )
+                if dl.returncode != 0 and dl.stderr.strip():
+                    print(f"[Download skip] {vid}: {dl.stderr.strip().splitlines()[-1]}")
             if not mp4.exists() or mp4.stat().st_size < 100_000:
                 continue
             dhash = compute_video_dhash(str(mp4))
