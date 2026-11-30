@@ -217,18 +217,18 @@ class DeduplicatedHarvester:
                 return str(p)
         return None
 
-    def _harvest_reddit(self, query: str, limit: int = 8) -> List[dict]:
+    def _harvest_reddit(self, query: str, limit: int = 20) -> List[dict]:
         import urllib.request, urllib.parse
-        url = f"https://www.reddit.com/search.json?q={urllib.parse.quote(query)}&sort=top&t=year&limit={limit}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; LevelZeroOneBot/1.0)"})
+        url = f"https://api.pullpush.io/reddit/search/submission/?q={urllib.parse.quote(query)}&size={limit}&sort=desc"
+        req = urllib.request.Request(url, headers={"User-Agent": "LevelZeroOne/1.0"})
         items = []
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            for child in data.get("data", {}).get("children", []):
-                p = child.get("data", {})
+            for p in data.get("data", []):
                 vid_id = f"r_{p.get('id', '')}"
-                if not p.get("is_video") and "v.redd.it" not in p.get("url", "") and "streamable.com" not in p.get("url", ""):
+                v_url = str(p.get("url", ""))
+                if not p.get("is_video") and "v.redd.it" not in v_url and "streamable.com" not in v_url:
                     continue
                 if vid_id in self.used_ids:
                     continue
@@ -236,28 +236,40 @@ class DeduplicatedHarvester:
                     "id": vid_id,
                     "title": p.get("title", ""),
                     "duration": 15,
-                    "url": f"https://www.reddit.com{p.get('permalink', '')}",
+                    "url": v_url if "v.redd.it" in v_url or "streamable.com" in v_url else f"https://www.reddit.com{p.get('permalink', '')}",
                 })
         except Exception as e:
-            print(f"[Reddit] Search note for '{query}': {e}")
+            print(f"[Reddit/Pullpush] Search note for '{query}': {e}")
         return items
 
-    def harvest_category(self, cat_id: str, cat_info: dict, work_dir: Path, max_candidates: int = 10) -> List[dict]:
+    def harvest_category(self, cat_id: str, cat_info: dict, work_dir: Path, max_candidates: int = 12) -> List[dict]:
         work_dir.mkdir(parents=True, exist_ok=True)
         name = cat_info.get("name", cat_id.replace("_", " "))
+        harv = cat_info.get("harvester", {})
+        primary_q = harv.get("primary_queries", [])
+        fallback_q = harv.get("fallback_queries", [])
+        raw_queries = primary_q + fallback_q
+        if not raw_queries:
+            raw_queries = [f"{name} caught on camera shorts", f"{name} fails funny real life"]
+
         cookies_path = self._find_cookies()
-        yt_auth = ["--cookies", cookies_path] if cookies_path else ["--extractor-args", "youtube:player_client=android,web"]
+        yt_auth = ["--cookies", cookies_path, "--extractor-args", "youtube:player_client=tv,web_embedded,mweb"] if cookies_path else ["--extractor-args", "youtube:player_client=tv,web_embedded,android"]
         if cookies_path:
             print(f"[Harvest] Using cookies: {cookies_path}")
 
-        queries = [
-            f"ytsearch8:{name} caught on camera shorts",
-            f"ytsearch8:{name} viral moments shorts",
-            f"ytsearch6:{name} fails funny real life",
-        ]
         seen = set()
         candidates = []
-        for q in queries:
+        # 1. Pullpush Reddit first (immune to Colab IP 403/bot blocks)
+        for rq in raw_queries[:4]:
+            clean_rq = rq.replace(" shorts", "").replace(" cctv", "")
+            for r_item in self._harvest_reddit(clean_rq, limit=15):
+                if r_item["id"] not in seen:
+                    seen.add(r_item["id"])
+                    candidates.append(r_item)
+
+        # 2. YouTube search using registry's primary/fallback queries
+        for rq in raw_queries[:4]:
+            q = f"ytsearch8:{rq}"
             res = subprocess.run(
                 ["yt-dlp", "--js-runtimes", "node", *yt_auth, "--flat-playlist", "--dump-json", q],
                 capture_output=True,
@@ -288,13 +300,6 @@ class DeduplicatedHarvester:
                     })
                 except Exception:
                     pass
-
-        # Reddit fallback / supplement (works even on Colab datacenter IPs without YouTube cookies)
-        if len(candidates) < max_candidates:
-            for r_item in self._harvest_reddit(name, limit=10):
-                if r_item["id"] not in seen:
-                    seen.add(r_item["id"])
-                    candidates.append(r_item)
 
         print(f"[Harvest] {cat_id}: {len(candidates)} candidate URLs found.")
         downloaded = []
