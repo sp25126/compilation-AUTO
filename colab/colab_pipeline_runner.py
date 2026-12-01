@@ -514,26 +514,54 @@ if mode == "vlm1":
         torch.cuda.empty_cache()
         results.append({"id": item["id"], "raw": reply})
 else:
-    from transformers import AutoModel, AutoTokenizer
-    model = AutoModel.from_pretrained(
-        model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
-    ).eval()
-    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-    for item in payload["candidates"]:
-        img = load_capped_image(item["sheet_path"], max_dim=1024)
-        prompt = (
-            f"You are the Senior Video Ranker for '{payload['category_name']}'. "
-            "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
-            "1. Zero TV news graphics, zero heavy watermarks, 100% real-world footage.\n"
-            "2. Complete Cause -> Payoff -> Reaction story arc.\n"
-            "3. Score virality, stakes, and visual clarity from 1 to 10 (10 = Grandmaster Rank #1 finale).\n"
-            'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
+    if "qwen2-vl" in model_id.lower():
+        from transformers import Qwen2VLForConditionalGeneration
+        processor = AutoProcessor.from_pretrained(
+            model_id, min_pixels=256 * 28 * 28, max_pixels=768 * 28 * 28, trust_remote_code=True
         )
-        msgs = [{"role": "user", "content": [img, prompt]}]
-        with torch.inference_mode():
-            reply = model.chat(image=None, msgs=msgs, tokenizer=tokenizer)
-        torch.cuda.empty_cache()
-        results.append({"id": item["id"], "raw": reply})
+        model = Qwen2VLForConditionalGeneration.from_pretrained(
+            model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
+        ).eval()
+        for item in payload["candidates"]:
+            img = load_capped_image(item["sheet_path"], max_dim=1024)
+            prompt = (
+                f"You are the Senior Video Ranker for '{payload['category_name']}'. "
+                "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
+                "1. Zero TV news graphics, zero heavy watermarks, 100% real-world footage.\n"
+                "2. Complete Cause -> Payoff -> Reaction story arc.\n"
+                "3. Score virality, stakes, and visual clarity from 1 to 10 (10 = Grandmaster Rank #1 finale).\n"
+                'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
+            )
+            messages = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
+            text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            inputs = processor(text=[text], images=[img], padding=True, return_tensors="pt").to(model.device)
+            with torch.inference_mode():
+                out_ids = model.generate(**inputs, max_new_tokens=160)
+            reply = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
+            del inputs, out_ids
+            torch.cuda.empty_cache()
+            results.append({"id": item["id"], "raw": reply})
+    else:
+        from transformers import AutoModel, AutoTokenizer
+        model = AutoModel.from_pretrained(
+            model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
+        ).eval()
+        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+        for item in payload["candidates"]:
+            img = load_capped_image(item["sheet_path"], max_dim=1024)
+            prompt = (
+                f"You are the Senior Video Ranker for '{payload['category_name']}'. "
+                "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
+                "1. Zero TV news graphics, zero heavy watermarks, 100% real-world footage.\n"
+                "2. Complete Cause -> Payoff -> Reaction story arc.\n"
+                "3. Score virality, stakes, and visual clarity from 1 to 10 (10 = Grandmaster Rank #1 finale).\n"
+                'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
+            )
+            msgs = [{"role": "user", "content": [img, prompt]}]
+            with torch.inference_mode():
+                reply = model.chat(image=None, msgs=msgs, tokenizer=tokenizer)
+            torch.cuda.empty_cache()
+            results.append({"id": item["id"], "raw": reply})
 
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(results, f, indent=2)
@@ -560,7 +588,7 @@ class DualVLMCurator:
     def __init__(
         self,
         vlm1_model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
-        vlm2_model: str = "openbmb/MiniCPM-V-2_6",
+        vlm2_model: str = "Qwen/Qwen2-VL-7B-Instruct",
         clear_hf_cache: bool = True,
     ):
         self.vlm1_model = vlm1_model
@@ -728,7 +756,7 @@ def run_batch(
     batch_size: int = 5,
     start_category: Optional[str] = None,
     vlm1_model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
-    vlm2_model: str = "openbmb/MiniCPM-V-2_6",
+    vlm2_model: str = "Qwen/Qwen2-VL-7B-Instruct",
     clear_hf_cache: bool = True,
     github_sync: bool = True,
     out_dir: str = str(BASE_DIR / "output" / "colab_factory"),
@@ -790,7 +818,7 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--start-category", type=str, default=None)
     parser.add_argument("--vlm1", type=str, default="Qwen/Qwen2.5-VL-7B-Instruct")
-    parser.add_argument("--vlm2", type=str, default="openbmb/MiniCPM-V-2_6")
+    parser.add_argument("--vlm2", type=str, default="Qwen/Qwen2-VL-7B-Instruct")
     parser.add_argument("--no-clear-hf", action="store_true")
     parser.add_argument("--no-github-sync", action="store_true")
     parser.add_argument("--out-dir", type=str, default=str(BASE_DIR / "output" / "colab_factory"))
