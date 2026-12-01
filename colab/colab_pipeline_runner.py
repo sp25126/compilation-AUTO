@@ -452,205 +452,146 @@ class DeduplicatedHarvester:
         return downloaded
 
 
-# Subprocess worker script for isolated Dual-VLM inference (guarantees 100% VRAM release on exit)
-_VLM_WORKER_CODE = r'''
-import os, json, sys, gc, torch
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-from PIL import Image
-from transformers import AutoProcessor, BitsAndBytesConfig
-
-mode = sys.argv[1]       # "vlm1" or "vlm2"
-model_id = sys.argv[2]
-payload_path = sys.argv[3]
-out_path = sys.argv[4]
-
-with open(payload_path, "r", encoding="utf-8") as f:
-    payload = json.load(f)
-
-bnb_config = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_compute_dtype=torch.float16,
-    bnb_4bit_quant_type="nf4",
-)
-
-def load_capped_image(path, max_dim=1024):
-    img = Image.open(path).convert("RGB")
-    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
-    return img
-
-results = []
-if mode == "vlm1":
-    from transformers import Qwen2_5_VLForConditionalGeneration
-    processor = AutoProcessor.from_pretrained(
-        model_id,
-        min_pixels=256 * 28 * 28,
-        max_pixels=768 * 28 * 28,
-        trust_remote_code=True,
-    )
-    model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-        model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
-    ).eval()
-    for item in payload["candidates"]:
-        img = load_capped_image(item["sheet_path"], max_dim=1024)
-        prompt = (
-            f"You are a top 0.1% YouTube Shorts Curator for '{payload['category_name']}'. "
-            "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5 seconds, left-to-right, top-to-bottom). "
-            "Inspect carefully like a human editor:\n"
-            "1. REJECT (accept=false) if there are TV news tickers (GMA/Fox/Inside Edition), big subscribe watermarks, gaming footage, or AI animation.\n"
-            "2. Identify the exact Cause -> Payoff (Apex) -> Reaction arc. If a slow-mo replay starts after the reaction, set duration_sec BEFORE the replay.\n"
-            "3. Check if the vertical video has black pillarboxes on the left/right sides (has_black_sidebars=true).\n"
-            "4. Name the scene_setting in 1-2 words (e.g. living_room, stadium, roadway, forest, kitchen, gym) so we enforce visual diversity.\n"
-            "Reply ONLY with strict JSON:\n"
-            '{"accept": true/false, "reason": "...", "scene_setting": "...", "has_black_sidebars": true/false, '
-            '"start_sec": 0.0, "duration_sec": 6.0, "impact_sec": 3.0, "score": 1-10, "punchline": "2 WORD HOOK"}'
-        )
-        messages = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
-        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-        inputs = processor(text=[text], images=[img], padding=True, return_tensors="pt").to(model.device)
-        with torch.inference_mode():
-            out_ids = model.generate(**inputs, max_new_tokens=220)
-        reply = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
-        del inputs, out_ids
-        torch.cuda.empty_cache()
-        results.append({"id": item["id"], "raw": reply})
-else:
-    if "qwen2-vl" in model_id.lower():
-        from transformers import Qwen2VLForConditionalGeneration
-        processor = AutoProcessor.from_pretrained(
-            model_id, min_pixels=256 * 28 * 28, max_pixels=768 * 28 * 28, trust_remote_code=True
-        )
-        model = Qwen2VLForConditionalGeneration.from_pretrained(
-            model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
-        ).eval()
-        for item in payload["candidates"]:
-            img = load_capped_image(item["sheet_path"], max_dim=1024)
-            prompt = (
-                f"You are the Senior Video Ranker for '{payload['category_name']}'. "
-                "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
-                "1. Zero TV news graphics, zero heavy watermarks, 100% real-world footage.\n"
-                "2. Complete Cause -> Payoff -> Reaction story arc.\n"
-                "3. Score virality, stakes, and visual clarity from 1 to 10 (10 = Grandmaster Rank #1 finale).\n"
-                'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
-            )
-            messages = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
-            text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-            inputs = processor(text=[text], images=[img], padding=True, return_tensors="pt").to(model.device)
-            with torch.inference_mode():
-                out_ids = model.generate(**inputs, max_new_tokens=160)
-            reply = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
-            del inputs, out_ids
-            torch.cuda.empty_cache()
-            results.append({"id": item["id"], "raw": reply})
-    else:
-        from transformers import AutoModel, AutoTokenizer
-        model = AutoModel.from_pretrained(
-            model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
-        ).eval()
-        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-        for item in payload["candidates"]:
-            img = load_capped_image(item["sheet_path"], max_dim=1024)
-            prompt = (
-                f"You are the Senior Video Ranker for '{payload['category_name']}'. "
-                "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
-                "1. Zero TV news graphics, zero heavy watermarks, 100% real-world footage.\n"
-                "2. Complete Cause -> Payoff -> Reaction story arc.\n"
-                "3. Score virality, stakes, and visual clarity from 1 to 10 (10 = Grandmaster Rank #1 finale).\n"
-                'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
-            )
-            msgs = [{"role": "user", "content": [img, prompt]}]
-            with torch.inference_mode():
-                reply = model.chat(image=None, msgs=msgs, tokenizer=tokenizer)
-            torch.cuda.empty_cache()
-            results.append({"id": item["id"], "raw": reply})
-
-with open(out_path, "w", encoding="utf-8") as f:
-    json.dump(results, f, indent=2)
-
-del model
-gc.collect()
-torch.cuda.empty_cache()
-'''
-
-
-def _parse_json_reply(raw: str) -> dict:
-    m = re.search(r"\{[\s\S]*\}", raw)
-    if not m:
-        return {}
-    try:
-        return json.loads(m.group(0))
-    except Exception:
-        return {}
-
-
 class DualVLMCurator:
-    """Runs VLM #1 and VLM #2 sequentially in isolated subprocesses to protect GPU VRAM."""
+    """
+    Runs VLM #1 and VLM #2 sequentially via local Ollama (http://127.0.0.1:11434/api/chat).
+    Uses keep_alive=0 so each model unloads 100% of T4 VRAM before the next stage.
+    Never force-accepts rejected clips; enforces strict_visual_requirements and diversity.
+    """
 
     def __init__(
         self,
-        vlm1_model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
-        vlm2_model: str = "Qwen/Qwen2-VL-7B-Instruct",
-        clear_hf_cache: bool = True,
+        vlm1_model: str = "qwen2.5vl:7b",
+        vlm2_model: str = "minicpm-v:8b",
+        ollama_url: str = "http://127.0.0.1:11434/api/chat",
+        **kwargs,
     ):
         self.vlm1_model = vlm1_model
         self.vlm2_model = vlm2_model
-        self.clear_hf_cache = clear_hf_cache
+        self.ollama_url = ollama_url
 
-    def _run_vlm_subprocess(self, mode: str, model_id: str, payload: dict, work_dir: Path) -> List[dict]:
-        worker_py = work_dir / f"_worker_{mode}.py"
-        payload_json = work_dir / f"_payload_{mode}.json"
-        out_json = work_dir / f"_out_{mode}.json"
-        worker_py.write_text(_VLM_WORKER_CODE, encoding="utf-8")
-        payload_json.write_text(json.dumps(payload), encoding="utf-8")
+    @staticmethod
+    def _encode_capped_b64(image_path: str, max_dim: int = 1024) -> str:
+        import base64, io
+        from PIL import Image
+        img = Image.open(image_path).convert("RGB")
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88)
+        return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-        subprocess.run(
-            [sys.executable, str(worker_py), mode, model_id, str(payload_json), str(out_json)],
-            check=True,
+    def _ask_ollama(self, model: str, image_path: str, prompt: str, is_last: bool = False) -> dict:
+        import urllib.request
+        img_b64 = self._encode_capped_b64(image_path)
+        payload = {
+            "model": model,
+            "stream": False,
+            "format": "json",
+            "keep_alive": 0 if is_last else "5m",
+            "options": {"temperature": 0.1},
+            "messages": [
+                {
+                    "role": "user",
+                    "content": prompt,
+                    "images": [img_b64],
+                }
+            ],
+        }
+        req = urllib.request.Request(
+            self.ollama_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
         )
-        return json.loads(out_json.read_text(encoding="utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            content = data.get("message", {}).get("content", "{}")
+            return _parse_json_reply(content)
+        except Exception as e:
+            print(f"[Ollama/{model}] Inference note: {e}")
+            return {}
 
-    def curate_and_rank(self, cat_name: str, candidates: List[dict], work_dir: Path) -> List[dict]:
-        payload = {"category_name": cat_name, "candidates": candidates}
-        vlm1_out = {r["id"]: _parse_json_reply(r["raw"]) for r in self._run_vlm_subprocess("vlm1", self.vlm1_model, payload, work_dir)}
+    def curate_and_rank(self, cat_info: dict, candidates: List[dict]) -> List[dict]:
+        cat_name = cat_info.get("name", "Viral Moments")
+        strict_req = cat_info.get("harvester", {}).get(
+            "strict_visual_requirements",
+            f"Must clearly show real-world {cat_name} action with a visible payoff."
+        )
 
-        accepted = [c for c in candidates if vlm1_out.get(c["id"], {}).get("accept", True)]
-        if len(accepted) < 5:
-            accepted = candidates[:7]
+        # Phase 1: VLM #1 (Primary Curator)
+        print(f"[VLM #1: {self.vlm1_model}] Inspecting {len(candidates)} contact sheets...")
+        vlm1_accepted = []
+        for idx, c in enumerate(candidates):
+            is_last = idx == len(candidates) - 1
+            prompt = (
+                f"You are a top 0.1% YouTube Shorts Curator for category '{cat_name}'.\n"
+                f"STRICT VISUAL REQUIREMENT: {strict_req}\n"
+                "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5 seconds, left-to-right, top-to-bottom).\n"
+                "Analyze carefully:\n"
+                "1. REJECT (accept=false) immediately if: it is off-topic (talking head, politician, random animal not matching requirement), "
+                "gaming/FPS gameplay, AI animation, or has TV news tickers/big watermarks.\n"
+                "2. REJECT if there is no clear action/payoff in the clip.\n"
+                "3. Identify exact Cause -> Payoff -> Reaction window (start_sec, duration_sec between 4.5 and 8.5, impact_sec). "
+                "Cut BEFORE any slow-mo replay starts.\n"
+                "4. Name the specific activity_key in 1-2 words (e.g. 'trampoline', 'ice_rink', 'ladder', 'skateboard') so we never repeat the same activity.\n"
+                "5. Set has_black_sidebars=true if black pillarboxes appear on left/right.\n"
+                'Return ONLY JSON: {"accept": bool, "reason": str, "activity_key": str, "has_black_sidebars": bool, '
+                '"start_sec": float, "duration_sec": float, "impact_sec": float, "score": int, "punchline": str}'
+            )
+            m1 = self._ask_ollama(self.vlm1_model, c["sheet_path"], prompt, is_last=is_last)
+            if m1.get("accept") is True:
+                vlm1_accepted.append((c, m1))
+                print(f"  [VLM1 ACCEPT] {c['id']} ({m1.get('activity_key', '?')}, score={m1.get('score', '?')})")
+            else:
+                print(f"  [VLM1 REJECT] {c['id']}: {m1.get('reason', 'off-topic or invalid JSON')}")
 
-        vlm2_out = {r["id"]: _parse_json_reply(r["raw"]) for r in self._run_vlm_subprocess("vlm2", self.vlm2_model, {"category_name": cat_name, "candidates": accepted}, work_dir)}
+        if len(vlm1_accepted) < 5:
+            print(f"[Curator] Only {len(vlm1_accepted)} clips passed VLM #1 (need 5). Refusing garbage fallback.")
+            return []
 
-        if self.clear_hf_cache:
-            hf_cache = Path.home() / ".cache" / "huggingface" / "hub"
-            if hf_cache.exists():
-                shutil.rmtree(hf_cache, ignore_errors=True)
-                print("[VRAM/Disk] Cleared HuggingFace cache before video rendering.")
-
+        # Phase 2: VLM #2 (Senior Verifier & Ranker)
+        print(f"[VLM #2: {self.vlm2_model}] Verifying & ranking {len(vlm1_accepted)} shortlisted clips...")
         scored = []
-        for c in accepted:
-            m1 = vlm1_out.get(c["id"], {})
-            m2 = vlm2_out.get(c["id"], {})
-            if m2.get("verified") is False and len(accepted) > 5:
+        for idx, (c, m1) in enumerate(vlm1_accepted):
+            is_last = idx == len(vlm1_accepted) - 1
+            prompt = (
+                f"You are the Senior Video Ranker for '{cat_name}'.\n"
+                f"STRICT REQUIREMENT: {strict_req}\n"
+                "Verify this 2fps (0.5s/tile) contact sheet:\n"
+                "1. Is it 100% real-world footage matching the requirement (NOT gaming, NOT talking head, NOT TV news)?\n"
+                "2. Does it have a complete Cause -> Payoff -> Reaction arc?\n"
+                "3. Score virality, stakes, and visual clarity from 1 to 10.\n"
+                'Return ONLY JSON: {"verified": bool, "rank_score": int, "why": str}'
+            )
+            m2 = self._ask_ollama(self.vlm2_model, c["sheet_path"], prompt, is_last=is_last)
+            if m2.get("verified") is not True:
+                print(f"  [VLM2 REJECT] {c['id']}: {m2.get('why', 'failed verification')}")
                 continue
-            total_score = float(m1.get("score", 6)) + float(m2.get("rank_score", 6))
+            total_score = float(m1.get("score", 5)) + float(m2.get("rank_score", 5))
             scored.append({
                 **c,
-                "scene_setting": str(m1.get("scene_setting", "general")).lower().strip(),
+                "activity_key": str(m1.get("activity_key", "general")).lower().strip(),
                 "has_black_sidebars": bool(m1.get("has_black_sidebars", False)),
-                "start_sec": float(m1.get("start_sec", 0.0)),
-                "duration_sec": min(8.5, max(4.5, float(m1.get("duration_sec", 6.0)))),
-                "impact_sec": float(m1.get("impact_sec", 3.0)),
+                "start_sec": max(0.0, float(m1.get("start_sec", 0.0))),
+                "duration_sec": min(8.5, max(4.5, float(m1.get("duration_sec", 5.8)))),
+                "impact_sec": max(1.0, float(m1.get("impact_sec", 2.8))),
                 "punchline": str(m1.get("punchline", "INSANE MOMENT")).upper()[:22],
                 "total_score": total_score,
             })
 
-        # Enforce visual diversity: max 2 clips per scene_setting when enough candidates exist
+        if len(scored) < 5:
+            print(f"[Curator] Only {len(scored)} clips passed BOTH VLMs (need 5).")
+            return []
+
+        # Enforce visual diversity: max 1 clip per activity_key first, then fill if needed
         scored.sort(key=lambda x: x["total_score"], reverse=True)
         diverse = []
-        setting_counts: Dict[str, int] = {}
+        used_activities = set()
         for item in scored:
-            s = item["scene_setting"]
-            if setting_counts.get(s, 0) < 2:
+            act = item["activity_key"]
+            if act not in used_activities:
                 diverse.append(item)
-                setting_counts[s] = setting_counts.get(s, 0) + 1
+                used_activities.add(act)
             if len(diverse) == 5:
                 break
         if len(diverse) < 5:
@@ -660,10 +601,9 @@ class DualVLMCurator:
                 if len(diverse) == 5:
                     break
 
-        # Sort ascending so index 0 = Rank 5 (lowest) ... index 4 = Rank 1 (highest, longest)
+        # Sort ascending: index 0 = Rank 5 (opener) ... index 4 = Rank 1 (longest Grandmaster climax)
         diverse.sort(key=lambda x: x["total_score"])
-        if len(diverse) == 5:
-            diverse[4]["duration_sec"] = max(7.5, diverse[4]["duration_sec"])
+        diverse[4]["duration_sec"] = max(7.5, diverse[4]["duration_sec"])
         return diverse
 
 
@@ -740,7 +680,7 @@ class GPURenderAndMaster:
                 str(raw_mp4),
                 f"--props={cue_path}",
                 "--gl=angle",
-                "--concurrency=2",
+                "--concurrency=4",
                 "--log=warn",
             ],
             cwd=str(BASE_DIR),
@@ -755,9 +695,9 @@ class GPURenderAndMaster:
 def run_batch(
     batch_size: int = 5,
     start_category: Optional[str] = None,
-    vlm1_model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
-    vlm2_model: str = "Qwen/Qwen2-VL-7B-Instruct",
-    clear_hf_cache: bool = True,
+    vlm1_model: str = "qwen2.5vl:7b",
+    vlm2_model: str = "minicpm-v:8b",
+    clear_hf_cache: bool = False,
     github_sync: bool = True,
     out_dir: str = str(BASE_DIR / "output" / "colab_factory"),
 ):
@@ -766,7 +706,7 @@ def run_batch(
 
     tracker = CategoryTracker()
     harvester = DeduplicatedHarvester()
-    curator = DualVLMCurator(vlm1_model=vlm1_model, vlm2_model=vlm2_model, clear_hf_cache=clear_hf_cache)
+    curator = DualVLMCurator(vlm1_model=vlm1_model, vlm2_model=vlm2_model)
     renderer = GPURenderAndMaster()
 
     queue = tracker.get_queue(start_category=start_category, batch_size=batch_size)
@@ -780,7 +720,10 @@ def run_batch(
             if len(candidates) < 5:
                 print(f"[Skip] {cat_id}: fewer than 5 unique candidates found.")
                 continue
-            top5 = curator.curate_and_rank(cat_info.get("name", cat_id), candidates, work_dir)
+            top5 = curator.curate_and_rank(cat_info, candidates)
+            if len(top5) < 5:
+                print(f"[Skip] {cat_id}: VLM quality gate rejected off-topic clips (<5 clean clips).")
+                continue
             stem_rel = tracker.resolve_stem(cat_id)
             cue_path = renderer.normalize_and_build_cuesheet(cat_id, cat_info, top5, stem_rel, work_dir)
             qa_res = renderer.render_and_master(cat_id, cue_path, Path(out_dir))
@@ -817,8 +760,8 @@ if __name__ == "__main__":
     parser.add_argument("--self-test", action="store_true", help="Verify all 61 categories and stems resolve cleanly")
     parser.add_argument("--batch-size", type=int, default=5)
     parser.add_argument("--start-category", type=str, default=None)
-    parser.add_argument("--vlm1", type=str, default="Qwen/Qwen2.5-VL-7B-Instruct")
-    parser.add_argument("--vlm2", type=str, default="Qwen/Qwen2-VL-7B-Instruct")
+    parser.add_argument("--vlm1", type=str, default="qwen2.5vl:7b")
+    parser.add_argument("--vlm2", type=str, default="minicpm-v:8b")
     parser.add_argument("--no-clear-hf", action="store_true")
     parser.add_argument("--no-github-sync", action="store_true")
     parser.add_argument("--out-dir", type=str, default=str(BASE_DIR / "output" / "colab_factory"))
