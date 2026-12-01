@@ -209,6 +209,10 @@ class DeduplicatedHarvester:
         candidates = [
             BASE_DIR / "cookies.txt",
             BASE_DIR / "www.youtube.com_cookies.txt",
+            Path("/content/cookies.txt"),
+            Path("/content/www.youtube.com_cookies.txt"),
+            Path("/content/drive/MyDrive/cookies.txt"),
+            Path("/content/drive/MyDrive/www.youtube.com_cookies.txt"),
             Path("/content/drive/MyDrive/LevelZeroOne_Factory/cookies.txt"),
             Path("/content/drive/MyDrive/LevelZeroOne_Factory/www.youtube.com_cookies.txt"),
         ]
@@ -253,9 +257,13 @@ class DeduplicatedHarvester:
             raw_queries = [f"{name} caught on camera shorts", f"{name} fails funny real life"]
 
         cookies_path = self._find_cookies()
-        yt_auth = ["--cookies", cookies_path, "--extractor-args", "youtube:player_client=tv,web_embedded,mweb"] if cookies_path else ["--extractor-args", "youtube:player_client=tv,web_embedded,android"]
+        pot_arg = "youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416"
         if cookies_path:
             print(f"[Harvest] Using cookies: {cookies_path}")
+            yt_auth = ["--cookies", cookies_path, "--extractor-args", f"youtube:player_client=web,mweb;{pot_arg}"]
+        else:
+            print("[Harvest] WARNING: No cookies.txt found in MyDrive or /content! Using PO-token + mweb client.")
+            yt_auth = ["--extractor-args", f"youtube:player_client=mweb,tv;{pot_arg}"]
 
         seen = set()
         candidates = []
