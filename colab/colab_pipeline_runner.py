@@ -165,7 +165,7 @@ def compute_video_dhash(video_path: str) -> str:
         if not os.path.exists(frame_path) or os.path.getsize(frame_path) < 500:
             return ""
         img = Image.open(frame_path).convert("L").resize((9, 8), Image.Resampling.LANCZOS)
-        pixels = list(img.getdata())
+        pixels = list(img.get_flattened_data()) if hasattr(img, "get_flattened_data") else list(img.getdata())
         bits = []
         for row in range(8):
             for col in range(8):
@@ -418,7 +418,7 @@ class DeduplicatedHarvester:
                 dl = subprocess.run(
                     [
                         "yt-dlp", "--js-runtimes", "node", *extra,
-                        "-f", "bestvideo[height<=1920][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+                        "-f", "bestvideo[height<=1920]+bestaudio/best",
                         "--merge-output-format", "mp4",
                         "-o", str(mp4), c["url"],
                     ],
@@ -454,7 +454,8 @@ class DeduplicatedHarvester:
 
 # Subprocess worker script for isolated Dual-VLM inference (guarantees 100% VRAM release on exit)
 _VLM_WORKER_CODE = r'''
-import json, sys, gc, torch
+import os, json, sys, gc, torch
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 from PIL import Image
 from transformers import AutoProcessor, BitsAndBytesConfig
 
@@ -472,15 +473,25 @@ bnb_config = BitsAndBytesConfig(
     bnb_4bit_quant_type="nf4",
 )
 
+def load_capped_image(path, max_dim=1024):
+    img = Image.open(path).convert("RGB")
+    img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    return img
+
 results = []
 if mode == "vlm1":
     from transformers import Qwen2_5_VLForConditionalGeneration
-    processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+    processor = AutoProcessor.from_pretrained(
+        model_id,
+        min_pixels=256 * 28 * 28,
+        max_pixels=768 * 28 * 28,
+        trust_remote_code=True,
+    )
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
         model_id, quantization_config=bnb_config, device_map="auto", trust_remote_code=True
-    )
+    ).eval()
     for item in payload["candidates"]:
-        img = Image.open(item["sheet_path"]).convert("RGB")
+        img = load_capped_image(item["sheet_path"], max_dim=1024)
         prompt = (
             f"You are a top 0.1% YouTube Shorts Curator for '{payload['category_name']}'. "
             "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5 seconds, left-to-right, top-to-bottom). "
@@ -496,8 +507,11 @@ if mode == "vlm1":
         messages = [{"role": "user", "content": [{"type": "image", "image": img}, {"type": "text", "text": prompt}]}]
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         inputs = processor(text=[text], images=[img], padding=True, return_tensors="pt").to(model.device)
-        out_ids = model.generate(**inputs, max_new_tokens=220)
+        with torch.inference_mode():
+            out_ids = model.generate(**inputs, max_new_tokens=220)
         reply = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
+        del inputs, out_ids
+        torch.cuda.empty_cache()
         results.append({"id": item["id"], "raw": reply})
 else:
     from transformers import AutoModel, AutoTokenizer
@@ -506,7 +520,7 @@ else:
     ).eval()
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     for item in payload["candidates"]:
-        img = Image.open(item["sheet_path"]).convert("RGB")
+        img = load_capped_image(item["sheet_path"], max_dim=1024)
         prompt = (
             f"You are the Senior Video Ranker for '{payload['category_name']}'. "
             "Inspect this 2fps (0.5s/tile) contact sheet and verify:\n"
@@ -516,7 +530,9 @@ else:
             'Reply ONLY with strict JSON: {"verified": true/false, "rank_score": 1-10, "why": "..."}'
         )
         msgs = [{"role": "user", "content": [img, prompt]}]
-        reply = model.chat(image=None, msgs=msgs, tokenizer=tokenizer)
+        with torch.inference_mode():
+            reply = model.chat(image=None, msgs=msgs, tokenizer=tokenizer)
+        torch.cuda.empty_cache()
         results.append({"id": item["id"], "raw": reply})
 
 with open(out_path, "w", encoding="utf-8") as f:
