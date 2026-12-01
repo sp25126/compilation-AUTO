@@ -246,7 +246,89 @@ class DeduplicatedHarvester:
             print(f"[Reddit/Pullpush] Search note for '{query}': {e}")
         return items
 
-    def harvest_category(self, cat_id: str, cat_info: dict, work_dir: Path, max_candidates: int = 12) -> List[dict]:
+    def _harvest_dailymotion(self, query: str, limit: int = 10) -> List[dict]:
+        import urllib.request, urllib.parse
+        url = (
+            "https://api.dailymotion.com/videos"
+            f"?search={urllib.parse.quote(query)}&shorter_than=1&limit={limit}"
+            "&fields=id,title,duration,url"
+        )
+        items = []
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for v in data.get("list", []):
+                vid_id = f"dm_{v.get('id', '')}"
+                dur = v.get("duration") or 0
+                title = v.get("title", "")
+                if not v.get("id") or vid_id in self.used_ids:
+                    continue
+                if dur and (dur < 4 or dur > 55):
+                    continue
+                if any(w in title.lower() for w in ["compilation", "top 10", "top 20", "part "]):
+                    continue
+                items.append({
+                    "id": vid_id,
+                    "title": title,
+                    "duration": dur,
+                    "url": v.get("url"),
+                    "source": "dailymotion",
+                })
+        except Exception as e:
+            print(f"[Dailymotion] Search note for '{query}': {e}")
+        return items
+
+    def _harvest_bilibili(self, query: str, limit: int = 8) -> List[dict]:
+        import urllib.request, urllib.parse
+        url = f"https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword={urllib.parse.quote(query)}"
+        items = []
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            for v in data.get("data", {}).get("result", [])[:limit]:
+                bvid = v.get("bvid")
+                if not bvid:
+                    continue
+                vid_id = f"bili_{bvid}"
+                if vid_id in self.used_ids:
+                    continue
+                title = re.sub(r"<[^>]+>", "", v.get("title", ""))
+                items.append({
+                    "id": vid_id,
+                    "title": title,
+                    "duration": 20,
+                    "url": f"https://www.bilibili.com/video/{bvid}",
+                    "source": "bilibili",
+                })
+        except Exception as e:
+            print(f"[BiliBili] Search note for '{query}': {e}")
+        return items
+
+    def _download_with_pytubefix(self, url: str, mp4_path: Path) -> bool:
+        try:
+            from pytubefix import YouTube
+            for client in ["ANDROID_VR", "IOS", "WEB_EMBED"]:
+                try:
+                    yt = YouTube(url, client=client)
+                    stream = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc().first()
+                    if not stream:
+                        stream = yt.streams.filter(file_extension="mp4").order_by("resolution").desc().first()
+                    if stream:
+                        stream.download(output_path=str(mp4_path.parent), filename=mp4_path.name)
+                        if mp4_path.exists() and mp4_path.stat().st_size > 100_000:
+                            return True
+                except Exception:
+                    continue
+        except ImportError:
+            pass
+        return False
+
+    def harvest_category(self, cat_id: str, cat_info: dict, work_dir: Path, max_candidates: int = 14) -> List[dict]:
         work_dir.mkdir(parents=True, exist_ok=True)
         name = cat_info.get("name", cat_id.replace("_", " "))
         harv = cat_info.get("harvester", {})
@@ -262,63 +344,80 @@ class DeduplicatedHarvester:
             print(f"[Harvest] Using cookies: {cookies_path}")
             yt_auth = ["--cookies", cookies_path, "--extractor-args", f"youtube:player_client=web,mweb;{pot_arg}"]
         else:
-            print("[Harvest] WARNING: No cookies.txt found in MyDrive or /content! Using PO-token + mweb client.")
+            print("[Harvest] No cookies.txt found; prioritizing Dailymotion + BiliBili + Reddit + pytubefix.")
             yt_auth = ["--extractor-args", f"youtube:player_client=mweb,tv;{pot_arg}"]
 
         seen = set()
         candidates = []
-        # 1. Pullpush Reddit first (immune to Colab IP 403/bot blocks)
-        for rq in raw_queries[:4]:
+
+        # 1. Dailymotion Official API (zero bot-block on Colab IPs!)
+        for rq in raw_queries[:3]:
             clean_rq = rq.replace(" shorts", "").replace(" cctv", "")
-            for r_item in self._harvest_reddit(clean_rq, limit=15):
+            for dm_item in self._harvest_dailymotion(clean_rq, limit=8):
+                if dm_item["id"] not in seen:
+                    seen.add(dm_item["id"])
+                    candidates.append(dm_item)
+
+        # 2. BiliBili Search API (zero bot-block on Colab IPs!)
+        if len(candidates) < max_candidates:
+            for b_item in self._harvest_bilibili(name, limit=6):
+                if b_item["id"] not in seen:
+                    seen.add(b_item["id"])
+                    candidates.append(b_item)
+
+        # 3. Pullpush Reddit (best-effort)
+        if len(candidates) < max_candidates:
+            clean_rq = raw_queries[0].replace(" shorts", "").replace(" cctv", "")
+            for r_item in self._harvest_reddit(clean_rq, limit=10):
                 if r_item["id"] not in seen:
                     seen.add(r_item["id"])
                     candidates.append(r_item)
 
-        # 2. YouTube search using registry's primary/fallback queries
-        for rq in raw_queries[:4]:
-            q = f"ytsearch8:{rq}"
-            res = subprocess.run(
-                ["yt-dlp", "--js-runtimes", "node", *yt_auth, "--flat-playlist", "--dump-json", q],
-                capture_output=True,
-                text=True,
-            )
-            if res.returncode != 0 and res.stderr.strip():
-                print(f"[yt-dlp search note] {res.stderr.strip().splitlines()[-1]}")
-            for line in res.stdout.splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    d = json.loads(line)
-                    vid = d.get("id")
-                    dur = d.get("duration") or 0
-                    title = d.get("title", "")
-                    if not vid or vid in self.used_ids or vid in seen:
+        # 4. YouTube search (uses cookies/PO-token or pytubefix fallback)
+        if len(candidates) < max_candidates:
+            for rq in raw_queries[:3]:
+                q = f"ytsearch6:{rq}"
+                res = subprocess.run(
+                    ["yt-dlp", "--js-runtimes", "node", *yt_auth, "--flat-playlist", "--dump-json", q],
+                    capture_output=True,
+                    text=True,
+                )
+                for line in res.stdout.splitlines():
+                    if not line.strip():
                         continue
-                    if dur and (dur < 5 or dur > 45):
-                        continue
-                    if any(w in title.lower() for w in ["compilation", "top 10", "top 20", "part "]):
-                        continue
-                    seen.add(vid)
-                    candidates.append({
-                        "id": vid,
-                        "title": title,
-                        "duration": dur,
-                        "url": f"https://www.youtube.com/watch?v={vid}",
-                    })
-                except Exception:
-                    pass
+                    try:
+                        d = json.loads(line)
+                        vid = d.get("id")
+                        dur = d.get("duration") or 0
+                        title = d.get("title", "")
+                        if not vid or vid in self.used_ids or vid in seen:
+                            continue
+                        if dur and (dur < 5 or dur > 45):
+                            continue
+                        if any(w in title.lower() for w in ["compilation", "top 10", "top 20", "part "]):
+                            continue
+                        seen.add(vid)
+                        candidates.append({
+                            "id": vid,
+                            "title": title,
+                            "duration": dur,
+                            "url": f"https://www.youtube.com/watch?v={vid}",
+                            "source": "youtube",
+                        })
+                    except Exception:
+                        pass
 
-        print(f"[Harvest] {cat_id}: {len(candidates)} candidate URLs found.")
+        print(f"[Harvest] {cat_id}: {len(candidates)} candidate URLs found across multi-platform fetchers.")
         downloaded = []
         for c in candidates[:max_candidates]:
             vid = c["id"]
             mp4 = work_dir / f"{vid}.mp4"
             sheet = work_dir / f"{vid}_sheet.jpg"
             if not mp4.exists():
+                extra = yt_auth if c.get("source") == "youtube" else []
                 dl = subprocess.run(
                     [
-                        "yt-dlp", "--js-runtimes", "node", *yt_auth,
+                        "yt-dlp", "--js-runtimes", "node", *extra,
                         "-f", "bestvideo[height<=1920][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
                         "--merge-output-format", "mp4",
                         "-o", str(mp4), c["url"],
@@ -326,7 +425,12 @@ class DeduplicatedHarvester:
                     capture_output=True,
                     text=True,
                 )
-                if dl.returncode != 0 and dl.stderr.strip():
+                if (dl.returncode != 0 or not mp4.exists()) and c.get("source") == "youtube":
+                    if self._download_with_pytubefix(c["url"], mp4):
+                        print(f"[pytubefix] Downloaded {vid} via fallback client!")
+                    elif dl.stderr.strip():
+                        print(f"[Download skip] {vid}: {dl.stderr.strip().splitlines()[-1]}")
+                elif dl.returncode != 0 and dl.stderr.strip():
                     print(f"[Download skip] {vid}: {dl.stderr.strip().splitlines()[-1]}")
             if not mp4.exists() or mp4.stat().st_size < 100_000:
                 continue
