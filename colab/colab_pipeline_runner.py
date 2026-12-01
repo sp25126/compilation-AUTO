@@ -517,6 +517,17 @@ class DualVLMCurator:
             "strict_visual_requirements",
             f"Must clearly show real-world {cat_name} action with a visible payoff."
         )
+        few_shot_refs = (
+            "REFERENCE EXAMPLES (Learn from these exact editorial decisions):\n"
+            "- ACCEPT (score 9): Living room CCTV, toddler tumbles off foam steps at tile 4 (2.0s), dad throws pillow under head at tile 6 (3.0s), celebrates at tile 9 (4.5s) -> start_sec=0.0, duration_sec=5.15, impact_sec=2.8, activity_key='pillow_save', punchline='PILLOW SNIPER'.\n"
+            "- ACCEPT (score 10): Baseball stadium crowd, dad cradling baby catches 90mph foul ball barehanded at tile 6 (3.0s), crowd erupts tiles 8-16 -> start_sec=1.2, duration_sec=8.2, impact_sec=3.1, activity_key='stadium_catch', punchline='BAREHAND HERO'.\n"
+            "- ACCEPT (score 7): Crib home cam, child flips over rail at tile 3 (1.5s), dad dives & catches at tile 5 (2.5s), slow-mo replay starts at tile 10 (5.0s) -> cut BEFORE replay: start_sec=0.0, duration_sec=4.8, impact_sec=2.4, has_black_sidebars=true, activity_key='crib_dive'.\n"
+            "- REJECT (accept=false): Person in snow boots holding a stick next to a car for 6s with NO fall or payoff.\n"
+            "- REJECT (accept=false): Politician speaking at a desk or news anchor talking head.\n"
+            "- REJECT (accept=false): CS:GO / Call of Duty / GTA gaming footage or AI-generated animation.\n"
+            "- REJECT (accept=false): Random pet/marmot being petted when category requires human fails or physics.\n"
+            "- REJECT (accept=false): Good Morning America / Fox 5 / Inside Edition TV news banners or giant subscribe watermarks.\n"
+        )
 
         # Phase 1: VLM #1 (Primary Curator)
         print(f"[VLM #1: {self.vlm1_model}] Inspecting {len(candidates)} contact sheets...")
@@ -526,6 +537,7 @@ class DualVLMCurator:
             prompt = (
                 f"You are a top 0.1% YouTube Shorts Curator for category '{cat_name}'.\n"
                 f"STRICT VISUAL REQUIREMENT: {strict_req}\n"
+                f"{few_shot_refs}"
                 "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5 seconds, left-to-right, top-to-bottom).\n"
                 "Analyze carefully:\n"
                 "1. REJECT (accept=false) immediately if: it is off-topic (talking head, politician, random animal not matching requirement), "
@@ -557,6 +569,7 @@ class DualVLMCurator:
             prompt = (
                 f"You are the Senior Video Ranker for '{cat_name}'.\n"
                 f"STRICT REQUIREMENT: {strict_req}\n"
+                f"{few_shot_refs}"
                 "Verify this 2fps (0.5s/tile) contact sheet:\n"
                 "1. Is it 100% real-world footage matching the requirement (NOT gaming, NOT talking head, NOT TV news)?\n"
                 "2. Does it have a complete Cause -> Payoff -> Reaction arc?\n"
