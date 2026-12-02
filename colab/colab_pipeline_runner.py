@@ -452,6 +452,16 @@ class DeduplicatedHarvester:
         return downloaded
 
 
+def _parse_json_reply(raw: str) -> dict:
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return {}
+
+
 class DualVLMCurator:
     """
     Runs VLM #1 and VLM #2 sequentially via local Ollama (http://127.0.0.1:11434/api/chat).
@@ -503,7 +513,7 @@ class DualVLMCurator:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=180) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             content = data.get("message", {}).get("content", "{}")
             return _parse_json_reply(content)
