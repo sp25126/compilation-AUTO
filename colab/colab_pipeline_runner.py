@@ -215,7 +215,13 @@ class DeduplicatedHarvester:
             Path("/content/drive/MyDrive/www.youtube.com_cookies.txt"),
             Path("/content/drive/MyDrive/LevelZeroOne_Factory/cookies.txt"),
             Path("/content/drive/MyDrive/LevelZeroOne_Factory/www.youtube.com_cookies.txt"),
+            Path("/kaggle/working/cookies.txt"),
+            Path("/kaggle/working/www.youtube.com_cookies.txt"),
         ]
+        # Also scan /kaggle/input/*/*cookies.txt if running on Kaggle
+        kaggle_input = Path("/kaggle/input")
+        if kaggle_input.exists():
+            candidates.extend(sorted(kaggle_input.glob("**/*cookies.txt")))
         for p in candidates:
             if p.exists() and p.stat().st_size > 100:
                 return str(p)
@@ -246,11 +252,22 @@ class DeduplicatedHarvester:
             print(f"[Reddit/Pullpush] Search note for '{query}': {e}")
         return items
 
-    def _harvest_dailymotion(self, query: str, limit: int = 10) -> List[dict]:
+    @staticmethod
+    def _is_noisy_title(title: str) -> bool:
+        tl = title.lower()
+        noise = [
+            "compilation", "top 10", "top 20", "part ", "news", "speech", "parliament",
+            "csgo", "cs:go", "valorant", "minecraft", "roblox", "fortnite", "gta ",
+            "podcast", "interview", "trailer", "lyrics", "music video", "unboxing",
+            "recipe", "tutorial", "aldi", "haul", "episode", "full movie"
+        ]
+        return any(w in tl for w in noise)
+
+    def _harvest_dailymotion(self, query: str, limit: int = 12) -> List[dict]:
         import urllib.request, urllib.parse
         url = (
             "https://api.dailymotion.com/videos"
-            f"?search={urllib.parse.quote(query)}&shorter_than=1&limit={limit}"
+            f"?search={urllib.parse.quote(query)}&language=en&sort=visited&shorter_than=1&limit={limit}"
             "&fields=id,title,duration,url"
         )
         items = []
@@ -266,7 +283,7 @@ class DeduplicatedHarvester:
                     continue
                 if dur and (dur < 4 or dur > 55):
                     continue
-                if any(w in title.lower() for w in ["compilation", "top 10", "top 20", "part "]):
+                if self._is_noisy_title(title):
                     continue
                 items.append({
                     "id": vid_id,
@@ -350,7 +367,29 @@ class DeduplicatedHarvester:
         seen = set()
         candidates = []
 
-        # 1. Dailymotion Official API (zero bot-block on Colab IPs!)
+        # 0. Pre-harvested Local/Drive/Kaggle Input Pool (if user uploaded clips)
+        pre_dirs = [
+            Path(f"/content/drive/MyDrive/LevelZeroOne_Factory/preharvested/{cat_id}"),
+            Path(f"/kaggle/input/{cat_id}"),
+            Path(f"/kaggle/input/levelzeroone-preharvested/{cat_id}"),
+        ]
+        for pdir in pre_dirs:
+            if pdir.exists():
+                for mp4 in sorted(pdir.glob("*.mp4")):
+                    vid_id = mp4.stem
+                    if vid_id in self.used_ids or vid_id in seen:
+                        continue
+                    seen.add(vid_id)
+                    candidates.append({
+                        "id": vid_id,
+                        "title": vid_id,
+                        "duration": 15,
+                        "url": str(mp4),
+                        "local_src": str(mp4),
+                        "source": "preharvested",
+                    })
+
+        # 1. Dailymotion Official API (English + Most Visited + Noise Filtered)
         for rq in raw_queries[:3]:
             clean_rq = rq.replace(" shorts", "").replace(" cctv", "")
             for dm_item in self._harvest_dailymotion(clean_rq, limit=8):
@@ -414,8 +453,13 @@ class DeduplicatedHarvester:
             mp4 = work_dir / f"{vid}.mp4"
             sheet = work_dir / f"{vid}_sheet.jpg"
             if not mp4.exists():
+                if c.get("local_src") and Path(c["local_src"]).exists():
+                    shutil.copy2(c["local_src"], mp4)
+                    continue_dl = True
+                else:
+                    continue_dl = False
                 extra = yt_auth if c.get("source") == "youtube" else []
-                dl = subprocess.run(
+                dl = None if continue_dl else subprocess.run(
                     [
                         "yt-dlp", "--js-runtimes", "node", *extra,
                         "-f", "bestvideo[height<=1920]+bestaudio/best",
@@ -425,12 +469,12 @@ class DeduplicatedHarvester:
                     capture_output=True,
                     text=True,
                 )
-                if (dl.returncode != 0 or not mp4.exists()) and c.get("source") == "youtube":
+                if dl is not None and (dl.returncode != 0 or not mp4.exists()) and c.get("source") == "youtube":
                     if self._download_with_pytubefix(c["url"], mp4):
                         print(f"[pytubefix] Downloaded {vid} via fallback client!")
                     elif dl.stderr.strip():
                         print(f"[Download skip] {vid}: {dl.stderr.strip().splitlines()[-1]}")
-                elif dl.returncode != 0 and dl.stderr.strip():
+                elif dl is not None and dl.returncode != 0 and dl.stderr.strip():
                     print(f"[Download skip] {vid}: {dl.stderr.strip().splitlines()[-1]}")
             if not mp4.exists() or mp4.stat().st_size < 100_000:
                 continue
@@ -646,6 +690,12 @@ class GPURenderAndMaster:
         v_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"] if self._has_nvenc() else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
 
         cue_clips = []
+        audio_hook = cat_info.get("audio_hook", {})
+        hook_stem = audio_hook.get("stem", "")
+        if hook_stem.startswith("public/"):
+            hook_stem = hook_stem[len("public/"):]
+        has_valid_hook = bool(hook_stem and (BASE_DIR / "public" / hook_stem).exists())
+
         for idx, item in enumerate(top5):
             rank = 5 - idx
             dst = clips_dir / f"clip_{rank}.mp4"
@@ -662,19 +712,33 @@ class GPURenderAndMaster:
             ]
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
             dur_frames = int(round(item["duration_sec"] * 30))
-            impact_frame = min(dur_frames - 10, max(15, int(round(item["impact_sec"] * 30))))
-            cue_clips.append({
+            impact_frame = min(dur_frames - 15, max(15, int(round(item["impact_sec"] * 30))))
+
+            clip_entry = {
                 "videoPath": f"clips/colab_{cat_id}/clip_{rank}.mp4",
                 "durationInFrames": dur_frames,
                 "impactFrameOffset": impact_frame,
                 "punchlineText": item["punchline"],
-            })
+            }
+            if has_valid_hook and audio_hook.get("trigger_timing") == "at_climax_freeze":
+                freeze_jpg = clips_dir / f"freeze_{rank}.jpg"
+                freeze_sec = round(impact_frame / 30.0, 3)
+                subprocess.run(
+                    ["ffmpeg", "-y", "-ss", str(freeze_sec), "-i", str(dst), "-vframes", "1", "-q:v", "2", str(freeze_jpg)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                if freeze_jpg.exists():
+                    clip_entry["freezeImagePath"] = f"clips/colab_{cat_id}/freeze_{rank}.jpg"
+                    clip_entry["freezeFrameOffset"] = impact_frame
+                    clip_entry["freezeDurationFrames"] = int(audio_hook.get("freeze_frames", 36))
+                    clip_entry["audioHookPath"] = hook_stem
+            cue_clips.append(clip_entry)
 
         cue_path = work_dir / f"cue_sheet_{cat_id}.json"
         cue_data = {
-            "titleHeader": "Ranking Best Of",
-            "subjectHeader": cat_info.get("name", cat_id.replace("_", " ").title()),
-            "versionTag": "(Viral Edition)",
+            "titleHeader": cat_info.get("title_header", "Ranking Best Of"),
+            "subjectHeader": cat_info.get("subject_header", cat_info.get("name", cat_id.replace("_", " ").title())),
+            "versionTag": cat_info.get("version_tag", "(Viral Edition)"),
             "subCategoryId": cat_id,
             "subCategoryName": cat_info.get("name", cat_id).upper(),
             "niche": cat_info.get("niche", "human_fails"),
@@ -752,10 +816,25 @@ def run_batch(
             qa_res = renderer.render_and_master(cat_id, cue_path, Path(out_dir))
 
             if qa_res.get("status") == "PASS":
+                try:
+                    sys.path.insert(0, str(BASE_DIR))
+                    from scripts.multiplatform_metadata_engine import generate_multiplatform_packet
+                    packet = generate_multiplatform_packet(
+                        sub_category_id=cat_id,
+                        display_name=cat_info.get("name", cat_id.replace("_", " ").title()),
+                        niche=cat_info.get("niche", "human_fails"),
+                        video_path=qa_res.get("mastered_file", ""),
+                        ranks_summary=[x.get("punchline", "Viral Moment").title() for x in top5],
+                    )
+                    meta_path = Path(out_dir) / f"{cat_id}_metadata.json"
+                    meta_path.write_text(json.dumps(packet, indent=2), encoding="utf-8")
+                except Exception as me:
+                    print(f"[Metadata note] {me}")
+
                 harvester.save_used([x["id"] for x in top5], [x.get("dhash", "") for x in top5])
                 tracker.mark_completed(cat_id)
                 sync.push_memory(cat_id)
-                print(f"[SUCCESS] {cat_id} mastered & synced to GitHub!")
+                print(f"[SUCCESS] {cat_id} mastered + metadata exported & synced!")
             else:
                 print(f"[QA FAIL] {cat_id}: {qa_res}")
         finally:
