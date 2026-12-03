@@ -207,12 +207,14 @@ class DeduplicatedHarvester:
 
     def _find_cookies(self) -> Optional[str]:
         candidates = [
+            BASE_DIR / "config" / "cookies.txt",
             BASE_DIR / "cookies.txt",
             BASE_DIR / "www.youtube.com_cookies.txt",
             Path("/content/cookies.txt"),
             Path("/content/www.youtube.com_cookies.txt"),
             Path("/content/drive/MyDrive/cookies.txt"),
             Path("/content/drive/MyDrive/www.youtube.com_cookies.txt"),
+            Path("/content/drive/MyDrive/LevelZeroOne_Factory/config/cookies.txt"),
             Path("/content/drive/MyDrive/LevelZeroOne_Factory/cookies.txt"),
             Path("/content/drive/MyDrive/LevelZeroOne_Factory/www.youtube.com_cookies.txt"),
             Path("/kaggle/working/cookies.txt"),
