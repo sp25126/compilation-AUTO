@@ -516,16 +516,26 @@ class DeduplicatedHarvester:
             except Exception:
                 dur = 16.0
             fps_val = 16.0 / dur
+            sheet.unlink(missing_ok=True)
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-i", str(mp4),
-                    "-vf", f"fps={fps_val:.5f},scale=360:-1,tile=4x4",
+                    "-vf", f"fps={fps_val:.5f},scale=320:-1,tile=4x4",
                     "-frames:v", "1", "-q:v", "3", str(sheet),
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            if sheet.exists():
+            valid_sheet = False
+            if sheet.exists() and sheet.stat().st_size > 2000:
+                try:
+                    from PIL import Image
+                    with Image.open(sheet) as im:
+                        im.verify()
+                    valid_sheet = True
+                except Exception:
+                    sheet.unlink(missing_ok=True)
+            if valid_sheet:
                 c["mp4_path"] = str(mp4)
                 c["sheet_path"] = str(sheet)
                 c["dhash"] = dhash
@@ -564,23 +574,27 @@ class DualVLMCurator:
         self.ollama_url = ollama_url
 
     @staticmethod
-    def _encode_capped_b64(image_path: str, max_dim: int = 1280) -> str:
+    def _encode_capped_b64(image_path: str, max_dim: int = 1024) -> str:
         import base64, io
         from PIL import Image
         img = Image.open(image_path).convert("RGB")
         img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        img.save(buf, format="JPEG", quality=88)
+        img.save(buf, format="JPEG", quality=85)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
     def _ask_ollama(self, model: str, image_path: str, prompt: str, is_last: bool = False) -> dict:
         import urllib.request
-        img_b64 = self._encode_capped_b64(image_path)
+        try:
+            img_b64 = self._encode_capped_b64(image_path)
+        except Exception as e:
+            print(f"[Ollama/{model}] Bad contact sheet {image_path}: {e}")
+            return {}
         payload = {
             "model": model,
             "stream": False,
             "format": "json",
-            "keep_alive": 0 if is_last else "5m",
+            "keep_alive": 0 if is_last else "10m",
             "options": {"temperature": 0.1},
             "messages": [
                 {
@@ -596,7 +610,7 @@ class DualVLMCurator:
             headers={"Content-Type": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=300) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             content = data.get("message", {}).get("content", "{}")
             return _parse_json_reply(content)
