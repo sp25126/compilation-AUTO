@@ -750,7 +750,9 @@ class GPURenderAndMaster:
     ) -> Path:
         clips_dir = BASE_DIR / "public" / "clips" / f"colab_{cat_id}"
         clips_dir.mkdir(parents=True, exist_ok=True)
-        v_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"] if self._has_nvenc() else ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+        use_nvenc = self._has_nvenc()
+        nvenc_codec = ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19"]
+        x264_codec = ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]
 
         cue_clips = []
         audio_hook = cat_info.get("audio_hook", {})
@@ -762,18 +764,21 @@ class GPURenderAndMaster:
         for idx, item in enumerate(top5):
             rank = 5 - idx
             dst = clips_dir / f"clip_{rank}.mp4"
-            vf = "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,fps=30" if item.get("has_black_sidebars") else "fps=30"
-            cmd = [
+            vf = "crop=ih*9/16:ih:(iw-ih*9/16)/2:0,scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30" if item.get("has_black_sidebars") else "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30"
+            base_in = [
                 "ffmpeg", "-y",
                 "-ss", str(item["start_sec"]),
                 "-i", item["mp4_path"],
                 "-t", str(item["duration_sec"]),
                 "-vf", vf,
-                *v_codec, "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-                str(dst),
             ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            tail_out = ["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2", str(dst)]
+            codec = nvenc_codec if use_nvenc else x264_codec
+            res = subprocess.run([*base_in, *codec, *tail_out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if res.returncode != 0 and use_nvenc:
+                subprocess.run([*base_in, *x264_codec, *tail_out], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            elif res.returncode != 0:
+                raise subprocess.CalledProcessError(res.returncode, [*base_in, *codec, *tail_out])
             dur_frames = int(round(item["duration_sec"] * 30))
             impact_frame = min(dur_frames - 15, max(15, int(round(item["impact_sec"] * 30))))
 
