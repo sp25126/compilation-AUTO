@@ -391,51 +391,52 @@ class DeduplicatedHarvester:
                         "source": "preharvested",
                     })
 
-        # 1. Dailymotion Official API (English + Most Visited + Noise Filtered)
-        for rq in raw_queries[:3]:
-            clean_rq = rq.replace(" shorts", "").replace(" cctv", "")
-            for dm_item in self._harvest_dailymotion(clean_rq, limit=8):
-                if dm_item["id"] not in seen:
-                    seen.add(dm_item["id"])
-                    candidates.append(dm_item)
-
-        # 2. BiliBili Search API (zero bot-block on Colab IPs!)
-        if len(candidates) < max_candidates:
-            for b_item in self._harvest_bilibili(name, limit=6):
-                if b_item["id"] not in seen:
-                    seen.add(b_item["id"])
-                    candidates.append(b_item)
-
-        # 3. Pullpush Reddit (best-effort)
-        if len(candidates) < max_candidates:
-            clean_rq = raw_queries[0].replace(" shorts", "").replace(" cctv", "")
-            for r_item in self._harvest_reddit(clean_rq, limit=10):
-                if r_item["id"] not in seen:
-                    seen.add(r_item["id"])
-                    candidates.append(r_item)
-
-        # 4. YouTube search (uses cookies/PO-token or pytubefix fallback)
-        if len(candidates) < max_candidates:
-            for rq in raw_queries[:3]:
-                q = f"ytsearch6:{rq}"
-                res = subprocess.run(
-                    ["yt-dlp", "--js-runtimes", "node", *yt_auth, "--flat-playlist", "--dump-json", q],
-                    capture_output=True,
-                    text=True,
-                )
-                for line in res.stdout.splitlines():
-                    if not line.strip():
+        # 1. YouTube Search FIRST (yt-dlp flat-playlist + pytubefix Search fallback; highest signal-to-noise!)
+        for rq in raw_queries[:4]:
+            q = f"ytsearch8:{rq}"
+            res = subprocess.run(
+                ["yt-dlp", "--js-runtimes", "node", *yt_auth, "--flat-playlist", "--dump-json", q],
+                capture_output=True,
+                text=True,
+            )
+            yt_found_this_q = 0
+            for line in res.stdout.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                    vid = d.get("id")
+                    dur = d.get("duration") or 0
+                    title = d.get("title", "")
+                    if not vid or vid in self.used_ids or vid in seen:
                         continue
-                    try:
-                        d = json.loads(line)
-                        vid = d.get("id")
-                        dur = d.get("duration") or 0
-                        title = d.get("title", "")
+                    if dur and (dur < 4 or dur > 45):
+                        continue
+                    if self._is_noisy_title(title):
+                        continue
+                    seen.add(vid)
+                    candidates.append({
+                        "id": vid,
+                        "title": title,
+                        "duration": dur,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                        "source": "youtube",
+                    })
+                    yt_found_this_q += 1
+                except Exception:
+                    pass
+            if yt_found_this_q == 0:
+                try:
+                    from pytubefix import Search
+                    for v in Search(rq).videos[:6]:
+                        vid = v.video_id
+                        dur = v.length or 0
+                        title = v.title or ""
                         if not vid or vid in self.used_ids or vid in seen:
                             continue
-                        if dur and (dur < 5 or dur > 45):
+                        if dur and (dur < 4 or dur > 45):
                             continue
-                        if any(w in title.lower() for w in ["compilation", "top 10", "top 20", "part "]):
+                        if self._is_noisy_title(title):
                             continue
                         seen.add(vid)
                         candidates.append({
@@ -445,8 +446,25 @@ class DeduplicatedHarvester:
                             "url": f"https://www.youtube.com/watch?v={vid}",
                             "source": "youtube",
                         })
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+
+        # 2. Pullpush Reddit (clean viral clips, best-effort)
+        if len(candidates) < max_candidates:
+            clean_rq = raw_queries[0].replace(" shorts", "").replace(" cctv", "")
+            for r_item in self._harvest_reddit(clean_rq, limit=10):
+                if r_item["id"] not in seen:
+                    seen.add(r_item["id"])
+                    candidates.append(r_item)
+
+        # 3. Dailymotion LAST-RESORT fallback (only if YouTube + Reddit returned < 8)
+        if len(candidates) < 8:
+            for rq in raw_queries[:2]:
+                clean_rq = rq.replace(" shorts", "").replace(" cctv", "")
+                for dm_item in self._harvest_dailymotion(clean_rq, limit=6):
+                    if dm_item["id"] not in seen:
+                        seen.add(dm_item["id"])
+                        candidates.append(dm_item)
 
         print(f"[Harvest] {cat_id}: {len(candidates)} candidate URLs found across multi-platform fetchers.")
         downloaded = []
@@ -613,6 +631,7 @@ class DualVLMCurator:
             else:
                 print(f"  [VLM1 REJECT] {c['id']}: {m1.get('reason', 'off-topic or invalid JSON')}")
 
+        subprocess.run(["ollama", "stop", self.vlm1_model], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if len(vlm1_accepted) < 5:
             print(f"[Curator] Only {len(vlm1_accepted)} clips passed VLM #1 (need 5). Refusing garbage fallback.")
             return []
@@ -648,6 +667,7 @@ class DualVLMCurator:
                 "total_score": total_score,
             })
 
+        subprocess.run(["ollama", "stop", self.vlm2_model], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if len(scored) < 5:
             print(f"[Curator] Only {len(scored)} clips passed BOTH VLMs (need 5).")
             return []
