@@ -503,8 +503,25 @@ class DeduplicatedHarvester:
                 print(f"[Dedup] Skipping perceptual duplicate: {vid} ({dhash})")
                 mp4.unlink(missing_ok=True)
                 continue
+            probe = subprocess.run(
+                [
+                    "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1", str(mp4),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            try:
+                dur = max(2.0, float(probe.stdout.strip()))
+            except Exception:
+                dur = 16.0
+            fps_val = 16.0 / dur
             subprocess.run(
-                ["ffmpeg", "-y", "-i", str(mp4), "-vf", "fps=2,scale=260:-1,tile=6x6", "-frames:v", "1", "-q:v", "3", str(sheet)],
+                [
+                    "ffmpeg", "-y", "-i", str(mp4),
+                    "-vf", f"fps={fps_val:.5f},scale=360:-1,tile=4x4",
+                    "-frames:v", "1", "-q:v", "3", str(sheet),
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -512,6 +529,8 @@ class DeduplicatedHarvester:
                 c["mp4_path"] = str(mp4)
                 c["sheet_path"] = str(sheet)
                 c["dhash"] = dhash
+                c["duration"] = dur
+                c["tile_step_sec"] = dur / 16.0
                 downloaded.append(c)
         return downloaded
 
@@ -545,7 +564,7 @@ class DualVLMCurator:
         self.ollama_url = ollama_url
 
     @staticmethod
-    def _encode_capped_b64(image_path: str, max_dim: int = 1024) -> str:
+    def _encode_capped_b64(image_path: str, max_dim: int = 1280) -> str:
         import base64, io
         from PIL import Image
         img = Image.open(image_path).convert("RGB")
@@ -593,13 +612,12 @@ class DualVLMCurator:
         )
         few_shot_refs = (
             "REFERENCE EXAMPLES (Learn from these exact editorial decisions):\n"
-            "- ACCEPT (score 9): Living room CCTV, toddler tumbles off foam steps at tile 4 (2.0s), dad throws pillow under head at tile 6 (3.0s), celebrates at tile 9 (4.5s) -> start_sec=0.0, duration_sec=5.15, impact_sec=2.8, activity_key='pillow_save', punchline='PILLOW SNIPER'.\n"
-            "- ACCEPT (score 10): Baseball stadium crowd, dad cradling baby catches 90mph foul ball barehanded at tile 6 (3.0s), crowd erupts tiles 8-16 -> start_sec=1.2, duration_sec=8.2, impact_sec=3.1, activity_key='stadium_catch', punchline='BAREHAND HERO'.\n"
-            "- ACCEPT (score 7): Crib home cam, child flips over rail at tile 3 (1.5s), dad dives & catches at tile 5 (2.5s), slow-mo replay starts at tile 10 (5.0s) -> cut BEFORE replay: start_sec=0.0, duration_sec=4.8, impact_sec=2.4, has_black_sidebars=true, activity_key='crib_dive'.\n"
-            "- REJECT (accept=false): Person in snow boots holding a stick next to a car for 6s with NO fall or payoff.\n"
-            "- REJECT (accept=false): Politician speaking at a desk or news anchor talking head.\n"
-            "- REJECT (accept=false): CS:GO / Call of Duty / GTA gaming footage or AI-generated animation.\n"
-            "- REJECT (accept=false): Random pet/marmot being petted when category requires human fails or physics.\n"
+            "- ACCEPT (score 9): Living room CCTV, toddler tumbles off foam steps, dad throws pillow under head, celebrates -> start_sec=0.0, duration_sec=5.2, impact_sec=2.8, activity_key='pillow_save', punchline='PILLOW SNIPER'.\n"
+            "- ACCEPT (score 10): Baseball stadium crowd, dad cradling baby catches foul ball barehanded, crowd erupts -> start_sec=1.2, duration_sec=7.5, impact_sec=3.1, activity_key='stadium_catch', punchline='BAREHAND HERO'.\n"
+            "- ACCEPT (score 7): Home cam, child flips over crib rail, dad dives & catches, slow-mo replay follows -> cut BEFORE replay: start_sec=0.0, duration_sec=4.8, impact_sec=2.4, has_black_sidebars=true, activity_key='crib_dive'.\n"
+            "- REJECT (accept=false): Person standing still talking to camera or holding a prop with NO action or payoff.\n"
+            "- REJECT (accept=false): Politician speaking at a desk, podcast, or news anchor talking head.\n"
+            "- REJECT (accept=false): CS:GO / Call of Duty / GTA / Minecraft gaming footage or AI-generated animation.\n"
             "- REJECT (accept=false): Good Morning America / Fox 5 / Inside Edition TV news banners or giant subscribe watermarks.\n"
         )
 
@@ -608,17 +626,20 @@ class DualVLMCurator:
         vlm1_accepted = []
         for idx, c in enumerate(candidates):
             is_last = idx == len(candidates) - 1
+            dur = float(c.get("duration", 16.0))
+            step = float(c.get("tile_step_sec", dur / 16.0))
             prompt = (
                 f"You are a top 0.1% YouTube Shorts Curator for category '{cat_name}'.\n"
                 f"STRICT VISUAL REQUIREMENT: {strict_req}\n"
                 f"{few_shot_refs}"
-                "This 6x6 contact sheet is sampled at 2fps (each tile = 0.5 seconds, left-to-right, top-to-bottom).\n"
+                f"This 4x4 grid shows 16 sequential frames from ONE continuous {dur:.1f}s video clip "
+                f"(tile 1 = 0.0s to tile 16 = {dur:.1f}s, ~{step:.2f}s per tile, left-to-right, top-to-bottom).\n"
                 "Analyze carefully:\n"
-                "1. REJECT (accept=false) immediately if: it is off-topic (talking head, politician, random animal not matching requirement), "
-                "gaming/FPS gameplay, AI animation, or has TV news tickers/big watermarks.\n"
-                "2. REJECT if there is no clear action/payoff in the clip.\n"
-                "3. Identify exact Cause -> Payoff -> Reaction window (start_sec, duration_sec between 4.5 and 8.5, impact_sec). "
-                "Cut BEFORE any slow-mo replay starts.\n"
+                "1. REJECT (accept=false) ONLY if: it is gaming/FPS/GTA gameplay, AI animation, a talking head/podcast/news anchor, "
+                "a static slideshow/tutorial with no action, TV news tickers, or completely unrelated to the category.\n"
+                f"2. ACCEPT (accept=true) if this is genuine real-world footage fitting '{cat_name}' with a visible action, fail, reaction, or payoff anywhere in the 16 frames.\n"
+                f"3. Identify the best Cause -> Payoff -> Reaction window within 0.0s..{dur:.1f}s "
+                "(start_sec, duration_sec between 4.5 and 8.5, impact_sec relative to start_sec). Cut BEFORE any slow-mo replay.\n"
                 "4. Name the specific activity_key in 1-2 words (e.g. 'trampoline', 'ice_rink', 'ladder', 'skateboard') so we never repeat the same activity.\n"
                 "5. Set has_black_sidebars=true if black pillarboxes appear on left/right.\n"
                 'Return ONLY JSON: {"accept": bool, "reason": str, "activity_key": str, "has_black_sidebars": bool, '
@@ -641,13 +662,15 @@ class DualVLMCurator:
         scored = []
         for idx, (c, m1) in enumerate(vlm1_accepted):
             is_last = idx == len(vlm1_accepted) - 1
+            dur = float(c.get("duration", 16.0))
+            step = float(c.get("tile_step_sec", dur / 16.0))
             prompt = (
                 f"You are the Senior Video Ranker for '{cat_name}'.\n"
                 f"STRICT REQUIREMENT: {strict_req}\n"
                 f"{few_shot_refs}"
-                "Verify this 2fps (0.5s/tile) contact sheet:\n"
-                "1. Is it 100% real-world footage matching the requirement (NOT gaming, NOT talking head, NOT TV news)?\n"
-                "2. Does it have a complete Cause -> Payoff -> Reaction arc?\n"
+                f"Verify this 4x4 sequential contact sheet ({dur:.1f}s total, ~{step:.2f}s per tile):\n"
+                "1. Is it real-world footage matching the category (NOT gaming, NOT talking head, NOT TV news)?\n"
+                "2. Does it show a clear Cause -> Payoff -> Reaction moment?\n"
                 "3. Score virality, stakes, and visual clarity from 1 to 10.\n"
                 'Return ONLY JSON: {"verified": bool, "rank_score": int, "why": str}'
             )
@@ -656,13 +679,17 @@ class DualVLMCurator:
                 print(f"  [VLM2 REJECT] {c['id']}: {m2.get('why', 'failed verification')}")
                 continue
             total_score = float(m1.get("score", 5)) + float(m2.get("rank_score", 5))
+            clip_dur = min(8.5, max(4.5, float(m1.get("duration_sec", 5.8))))
+            clip_dur = min(clip_dur, dur)
+            start_sec = max(0.0, min(float(m1.get("start_sec", 0.0)), max(0.0, dur - clip_dur)))
+            impact_sec = min(max(0.8, float(m1.get("impact_sec", clip_dur * 0.5))), max(0.8, clip_dur - 0.5))
             scored.append({
                 **c,
                 "activity_key": str(m1.get("activity_key", "general")).lower().strip(),
                 "has_black_sidebars": bool(m1.get("has_black_sidebars", False)),
-                "start_sec": max(0.0, float(m1.get("start_sec", 0.0))),
-                "duration_sec": min(8.5, max(4.5, float(m1.get("duration_sec", 5.8)))),
-                "impact_sec": max(1.0, float(m1.get("impact_sec", 2.8))),
+                "start_sec": start_sec,
+                "duration_sec": clip_dur,
+                "impact_sec": impact_sec,
                 "punchline": str(m1.get("punchline", "INSANE MOMENT")).upper()[:22],
                 "total_score": total_score,
             })
