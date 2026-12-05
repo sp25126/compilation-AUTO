@@ -823,6 +823,7 @@ class GPURenderAndMaster:
         qa_sheet = out_dir / f"{cat_id}_qa_sheet.jpg"
 
         npx_bin = "npx.cmd" if sys.platform == "win32" else "npx"
+        remotion_conc = max(1, min(4, os.cpu_count() or 2))
         subprocess.run(
             [
                 npx_bin, "remotion", "render",
@@ -830,7 +831,7 @@ class GPURenderAndMaster:
                 str(raw_mp4),
                 f"--props={cue_path}",
                 "--gl=angle",
-                "--concurrency=4",
+                f"--concurrency={remotion_conc}",
                 "--log=warn",
             ],
             cwd=str(BASE_DIR),
@@ -866,7 +867,7 @@ def run_batch(
         cat_info = tracker.subcategories[cat_id]
         work_dir = BASE_DIR / "temp_harvest" / f"colab_{cat_id}"
         try:
-            candidates = harvester.harvest_category(cat_id, cat_info, work_dir)
+            candidates = harvester.harvest_category(cat_id, cat_info, work_dir, max_candidates=20)
             if len(candidates) < 5:
                 print(f"[Skip] {cat_id}: fewer than 5 unique candidates found.")
                 continue
